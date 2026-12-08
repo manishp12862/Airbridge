@@ -14,7 +14,9 @@ import {
   isControlMessage,
   parseIncomingChunk,
   sliceFileOffsets,
-  shouldWaitBackpressure
+  shouldWaitBackpressure,
+  isTransferComplete,
+  sanitizeFileName
 } from '../client/src/transfer-core.ts';
 
 test('1. Protocol: File Header and Done message structures', () => {
@@ -141,4 +143,24 @@ test('7. End-to-End Simulation: Chunking, simulated transfer, and byte-for-byte 
   const reconstructedHash = crypto.createHash('sha256').update(reconstructed).digest('hex');
 
   assert.equal(reconstructedHash, originalHash, 'SHA-256 hash of sent and received file must match perfectly');
+});
+
+test('8. Large File Progress & Completion: never reports 100% before all bytes arrive', () => {
+  const largeZipSize = 1224065679; // ~1.14 GB
+  const nearDone = largeZipSize - 1024 * 1024; // 1 MB remaining (~99.9%)
+
+  const pNearDone = calculateProgress(nearDone, largeZipSize, 1000, 11000);
+  assert.equal(pNearDone.percent, 99);
+  assert.equal(isTransferComplete(nearDone, largeZipSize), false);
+
+  const pDone = calculateProgress(largeZipSize, largeZipSize, 1000, 11000);
+  assert.equal(pDone.percent, 100);
+  assert.equal(isTransferComplete(largeZipSize, largeZipSize), true);
+  assert.equal(isTransferComplete(0, 0), false);
+});
+
+test('9. Filename Sanitization: strips unsafe path characters for OPFS temp files', () => {
+  assert.equal(sanitizeFileName('archive.zip'), 'archive.zip');
+  assert.equal(sanitizeFileName('../bad/name:file?.zip'), '.._bad_name_file_.zip');
+  assert.equal(sanitizeFileName(''), 'file.bin');
 });

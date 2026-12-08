@@ -35,7 +35,8 @@ export function formatBytes(bytes: number): string {
 }
 
 export function calculateProgress(loaded: number, total: number, startTime: number, currentTime = Date.now()): ProgressInfo {
-  const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+  const rawPercent = total > 0 ? (loaded / total) * 100 : 0;
+  const percent = total > 0 && loaded >= total ? 100 : Math.min(99, Math.floor(rawPercent));
   const elapsedSec = Math.max(0.001, (currentTime - startTime) / 1000);
   const speedBytesPerSec = loaded / elapsedSec;
   const speedMBs = (speedBytesPerSec / (1024 * 1024)).toFixed(1);
@@ -47,6 +48,15 @@ export function calculateProgress(loaded: number, total: number, startTime: numb
     formattedLoaded: formatBytes(loaded),
     formattedTotal: formatBytes(total)
   };
+}
+
+export function isTransferComplete(receivedBytes: number, expectedSize: number): boolean {
+  return expectedSize > 0 && receivedBytes >= expectedSize;
+}
+
+export function sanitizeFileName(name: string): string {
+  const base = (name || 'file.bin').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
+  return base.length > 0 ? base : 'file.bin';
 }
 
 export function createFileHeader(name: string, size: number, type?: string): FileHeader {

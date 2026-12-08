@@ -9,7 +9,9 @@ import {
   parseIncomingChunk,
   calculateProgress,
   formatBytes,
-  shouldWaitBackpressure
+  shouldWaitBackpressure,
+  isTransferComplete,
+  sanitizeFileName
 } from './transfer-core';
 
 declare const Peer: any;
@@ -27,15 +29,26 @@ let peer: any = null;
 let activeConnection: any = null;
 let wakeLock: any = null;
 
+interface OpfsWritable {
+  write(data: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort?: () => Promise<void>;
+}
+
 interface IncomingFile {
   name: string;
   size: number;
   type: string;
   receivedBytes: number;
-  chunks: any[];
+  chunks: Uint8Array[];
+  opfsFileHandle?: FileSystemFileHandle;
+  opfsWritable?: OpfsWritable;
+  completed: boolean;
   startTime: number;
 }
 let currentIncomingFile: IncomingFile | null = null;
+let incomingQueue: Promise<void> = Promise.resolve();
+const OPFS_TEMP_PREFIX = 'airbridge-recv-';
 
 // -------------------------------------------------------------
 // DOM ELEMENTS
@@ -81,6 +94,7 @@ function init() {
   setupEventListeners();
   initPeer();
   requestWakeLock();
+  void cleanupOldOpfsFiles();
 }
 
 function generateRandomPin(): string {
@@ -183,15 +197,21 @@ function handleConnection(conn: any) {
   });
 
   conn.on('data', (data: any) => {
-    handleIncomingData(data);
+    incomingQueue = incomingQueue
+      .then(() => handleIncomingData(data))
+      .catch((err) => {
+        console.error('Error processing incoming data:', err);
+      });
   });
 
   conn.on('close', () => {
+    void abortCurrentIncomingFile();
     resetToPairingView('Connection closed by peer.');
   });
 
   conn.on('error', (err: any) => {
     console.error('Connection error:', err);
+    void abortCurrentIncomingFile();
     resetToPairingView('Connection error occurred.');
   });
 }
@@ -217,9 +237,16 @@ async function sendFile(file: File) {
   }
 
   while (offset < file.size) {
+    if (!activeConnection || !activeConnection.open) {
+      return;
+    }
+
     // Strict backpressure wait loop: ensures buffer in flight NEVER exceeds MAX_BUFFER_THRESHOLD
     if (dc) {
       while (shouldWaitBackpressure(dc.bufferedAmount, MAX_BUFFER_THRESHOLD)) {
+        if (!activeConnection || !activeConnection.open) {
+          return;
+        }
         await new Promise<void>((resolve) => {
           let resolved = false;
           const onLow = () => {
@@ -238,45 +265,101 @@ async function sendFile(file: File) {
     const chunkSlice = file.slice(offset, offset + DEFAULT_CHUNK_SIZE);
     const buffer = await chunkSlice.arrayBuffer();
 
+    if (!activeConnection || !activeConnection.open) {
+      return;
+    }
     activeConnection.send(buffer);
 
     offset += buffer.byteLength;
     updateTransferProgress(offset, file.size, startTime);
   }
 
-  setTimeout(() => {
-    if (activeConnection && activeConnection.open) {
-      activeConnection.send(createDoneSignal());
-      addHistoryItem(file.name, file.size, 'sent');
+  // Wait for remaining buffered data to flush before signaling completion
+  if (dc) {
+    const drainDeadline = Date.now() + 10000;
+    while (dc.bufferedAmount > 0 && Date.now() < drainDeadline && activeConnection?.open) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
     }
-  }, 100);
+  }
+
+  if (activeConnection && activeConnection.open) {
+    activeConnection.send(createDoneSignal());
+    addHistoryItem(file.name, file.size, 'sent');
+  }
 }
 
 // -------------------------------------------------------------
-// FILE RECEIVER
+// FILE RECEIVER (Disk-backed OPFS Streaming + Safe Fallback)
 // -------------------------------------------------------------
+async function cleanupOldOpfsFiles() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
+    const root = await navigator.storage.getDirectory();
+    const entries = (root as any).entries?.();
+    if (!entries) return;
+    for await (const [name] of entries) {
+      if (typeof name === 'string' && name.startsWith(OPFS_TEMP_PREFIX)) {
+        await root.removeEntry(name).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore OPFS cleanup errors in unsupported/private contexts
+  }
+}
+
+async function initIncomingStorage(file: IncomingFile) {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return;
+    const root = await navigator.storage.getDirectory();
+    const tempName = `${OPFS_TEMP_PREFIX}${Date.now()}-${sanitizeFileName(file.name)}`;
+    const handle = await root.getFileHandle(tempName, { create: true });
+    if (typeof (handle as any).createWritable === 'function') {
+      const writable: OpfsWritable = await (handle as any).createWritable();
+      file.opfsFileHandle = handle;
+      file.opfsWritable = writable;
+    }
+  } catch {
+    // Fall back to in-memory chunk accumulation if OPFS is unavailable
+  }
+}
+
+async function abortCurrentIncomingFile() {
+  if (currentIncomingFile && !currentIncomingFile.completed) {
+    try {
+      await currentIncomingFile.opfsWritable?.abort?.();
+    } catch {
+      // Ignore abort errors
+    }
+    currentIncomingFile.chunks = [];
+    currentIncomingFile = null;
+  }
+}
+
 async function handleIncomingData(data: any) {
   if (isControlMessage(data)) {
     if (data.type === 'header') {
+      await abortCurrentIncomingFile();
       currentIncomingFile = {
         name: data.name,
         size: data.size,
         type: data.mimeType || 'application/octet-stream',
         receivedBytes: 0,
         chunks: [],
+        completed: false,
         startTime: Date.now()
       };
+      await initIncomingStorage(currentIncomingFile);
       showProgressCard(data.name, data.size, true);
     } else if (data.type === 'done') {
-      if (currentIncomingFile) {
-        completeIncomingFile(currentIncomingFile);
+      if (currentIncomingFile && !currentIncomingFile.completed) {
+        await completeIncomingFile(currentIncomingFile);
         currentIncomingFile = null;
       }
     }
     return;
   }
 
-  if (currentIncomingFile) {
+  if (currentIncomingFile && !currentIncomingFile.completed) {
     let chunk = parseIncomingChunk(data);
     if (!chunk && typeof Blob !== 'undefined' && data instanceof Blob) {
       const arr = await data.arrayBuffer();
@@ -284,36 +367,61 @@ async function handleIncomingData(data: any) {
     }
 
     if (chunk) {
-      currentIncomingFile.chunks.push(chunk);
+      if (currentIncomingFile.opfsWritable) {
+        await currentIncomingFile.opfsWritable.write(chunk);
+      } else {
+        currentIncomingFile.chunks.push(chunk);
+      }
+
       currentIncomingFile.receivedBytes += chunk.byteLength;
       updateTransferProgress(
         currentIncomingFile.receivedBytes,
         currentIncomingFile.size,
         currentIncomingFile.startTime
       );
+
+      if (isTransferComplete(currentIncomingFile.receivedBytes, currentIncomingFile.size)) {
+        await completeIncomingFile(currentIncomingFile);
+        currentIncomingFile = null;
+      }
     }
   }
 }
 
-function completeIncomingFile(file: IncomingFile) {
-  const blob = new Blob(file.chunks as BlobPart[], { type: file.type || 'application/octet-stream' });
+async function completeIncomingFile(file: IncomingFile) {
+  if (file.completed) return;
+  file.completed = true;
+
+  const finalSize = file.size > 0 ? file.size : file.receivedBytes;
+  updateTransferProgress(finalSize, finalSize, file.startTime);
+
+  let blob: Blob;
+  if (file.opfsWritable && file.opfsFileHandle) {
+    await file.opfsWritable.close();
+    blob = await file.opfsFileHandle.getFile();
+  } else {
+    blob = new Blob(file.chunks as BlobPart[], { type: file.type || 'application/octet-stream' });
+    file.chunks = [];
+  }
+
   const objectUrl = URL.createObjectURL(blob);
 
   transferDoneBox.classList.remove('hidden');
   downloadBtn.href = objectUrl;
   downloadBtn.download = file.name;
+  addHistoryItem(file.name, finalSize, 'received', objectUrl);
 
-  // Auto trigger download for mobile Safari & Android Chrome
-  const a = document.createElement('a');
-  a.href = objectUrl;
-  a.download = file.name;
-  document.body.appendChild(a);
-  setTimeout(() => {
+  // Auto trigger download (best effort; Save File button remains available if blocked)
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = file.name;
+    document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-  }, 100);
-
-  addHistoryItem(file.name, file.size, 'received', objectUrl);
+  } catch {
+    // User can tap the visible Save File button
+  }
 }
 
 // -------------------------------------------------------------
@@ -354,10 +462,29 @@ function addHistoryItem(name: string, size: number, mode: 'sent' | 'received', d
 
   const item = document.createElement('div');
   item.className = 'history-item';
-  item.innerHTML = `
-    <span>${mode === 'sent' ? '↑' : '↓'} <strong>${name}</strong> <small style="color: var(--text-dim); margin-left: 0.4rem">(${formatBytes(size)})</small></span>
-    ${downloadUrl ? `<a href="${downloadUrl}" download="${name}" class="btn-save" style="font-size: 0.78rem; padding: 0.3rem 0.7rem;">Save</a>` : ''}
-  `;
+
+  const label = document.createElement('span');
+  label.textContent = `${mode === 'sent' ? '↑' : '↓'} `;
+  const strong = document.createElement('strong');
+  strong.textContent = name;
+  const small = document.createElement('small');
+  small.style.color = 'var(--text-dim)';
+  small.style.marginLeft = '0.4rem';
+  small.textContent = `(${formatBytes(size)})`;
+  label.append(strong, small);
+  item.appendChild(label);
+
+  if (downloadUrl) {
+    const saveLink = document.createElement('a');
+    saveLink.href = downloadUrl;
+    saveLink.download = name;
+    saveLink.className = 'btn-save';
+    saveLink.style.fontSize = '0.78rem';
+    saveLink.style.padding = '0.3rem 0.7rem';
+    saveLink.textContent = 'Save';
+    item.appendChild(saveLink);
+  }
+
   fileList.prepend(item);
 }
 
