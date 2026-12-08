@@ -27,7 +27,7 @@ jobs:
           node-version: 20
 
       - name: Install Client Dependencies
-        run: npm --prefix client ci
+        run: npm --prefix client install
 
       - name: Build Frontend
         run: npm --prefix client run build
